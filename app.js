@@ -543,7 +543,7 @@ async function startHlsPlayback(url, current, effectiveHeaders, effectiveProtect
             : data.details?.startsWith('key') ? 'encryption key' : 'video segment';
           networkFailure(resource, data.response?.code);
         } else if (data.type === Hls.ErrorTypes.KEY_SYSTEM_ERROR) {
-          fail('Decryption key error', 'Could not decrypt this HLS stream. Check the configured ClearKeys or license URL.');
+          fail('Decryption key error', 'Could not decrypt this HLS stream. Check the configured keys or license URL.');
         } else {
           fail('This stream could not be decoded', 'The playlist or a video segment is invalid or unsupported.');
         }
@@ -581,6 +581,21 @@ async function startDashPlayback(url, current, effectiveHeaders, effectiveProtec
       : null;
     const dashClearKeys = clearKeys ? clearKeysToDashMap(clearKeys) : null;
 
+    if (dashClearKeys || effectiveProtection?.licenseUrl) {
+      if (!window.isSecureContext) {
+        fail('HTTPS required for encrypted playback', 'Key decryption requires the player and parent page to be served over HTTPS.');
+        return;
+      }
+      const policy = document.permissionsPolicy || document.featurePolicy;
+      if (policy?.allowsFeature && policy.allowsFeature('encrypted-media') === false) {
+        fail(
+          'Encrypted media blocked by iframe',
+          'The parent page embedded this player without allow="encrypted-media" on the <iframe>, so the browser is blocking key decryption.'
+        );
+        return;
+      }
+    }
+
     player.updateSettings({
       debug: { logLevel: dashjs.Debug?.LOG_LEVEL_NONE ?? 0 },
       streaming: {
@@ -614,9 +629,9 @@ async function startDashPlayback(url, current, effectiveHeaders, effectiveProtec
             if (!hasMatchingKid) {
               fail(
                 'Decryption key error',
-                `The configured ClearKeys do not match this stream (requires Key ID ${manifestKids[0]}).`
+                `The configured keys do not match this stream (requires Key ID ${manifestKids[0]}).`
               );
-              return Promise.reject(new Error('ClearKey KID mismatch'));
+              return Promise.reject(new Error('Key ID mismatch'));
             }
           }
           response.data = rewriteMpdForClearKey(response.data, firstKidHex);
@@ -671,14 +686,14 @@ async function startDashPlayback(url, current, effectiveHeaders, effectiveProtec
       if (hasClearKeys) {
         fail(
           'Decryption key error',
-          'This encrypted stream could not be decrypted with the configured ClearKeys.'
+          'This encrypted stream could not be decrypted with the configured keys.'
         );
         return;
       }
       if (forceProtection || isLikelyProtectionError(event)) {
         fail(
           'Encrypted DASH stream',
-          'This stream requires ClearKeys or a license URL configured in channels.json.'
+          'This stream requires keys or a license URL configured in channels.json.'
         );
         return;
       }
@@ -694,7 +709,7 @@ async function startDashPlayback(url, current, effectiveHeaders, effectiveProtec
 
     player.on('public_keyError', () => {
       if (current !== generation || failed) return;
-      fail('Decryption key error', 'ClearKey decryption failed. Check the configured KID:KEY pairs.');
+      fail('Decryption key error', 'Key decryption failed. Check the configured keys.');
     });
 
     player.on('public_keyStatusesChanged', (ev) => {
@@ -718,7 +733,7 @@ async function startDashPlayback(url, current, effectiveHeaders, effectiveProtec
       clearTimeout(dashDecryptionWatchdog);
       dashDecryptionWatchdog = setTimeout(() => {
         if (current === generation && !failed && video.currentTime === 0 && video.readyState < 3) {
-          fail('Decryption key error', 'The video cannot decrypt frames with the configured ClearKeys.');
+          fail('Decryption key error', 'The video cannot decrypt frames with the configured keys.');
         }
       }, 7000);
       const onProgress = () => {
@@ -743,6 +758,45 @@ async function startDashPlayback(url, current, effectiveHeaders, effectiveProtec
 
 // --- Channel Switcher (channels.json) --------------------------------------
 
+const CLEARKEY_CAESAR_SHIFT = 13;
+
+function caesarDecodePrintable(text, shift = CLEARKEY_CAESAR_SHIFT) {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 32 && code <= 126) {
+      out += String.fromCharCode(((code - 32 - shift + 95) % 95) + 32);
+    } else {
+      out += text[i];
+    }
+  }
+  return out;
+}
+
+function decodeClearKeyEntry(entry) {
+  if (typeof entry !== 'string') return entry;
+  const trimmed = entry.trim();
+  if (!trimmed || trimmed.includes(':') || trimmed.includes('=')) return trimmed;
+  const payload = trimmed.startsWith('ck:') ? trimmed.slice(3) : trimmed;
+  try {
+    const shifted = atob(payload);
+    const decoded = caesarDecodePrintable(shifted);
+    if (decoded.includes(':') || decoded.includes('=')) return decoded;
+  } catch { /* fallback to raw */ }
+  return trimmed;
+}
+
+function decodeChannelClearKeys(rawKeys) {
+  if (!rawKeys) return rawKeys;
+  if (Array.isArray(rawKeys)) {
+    return rawKeys.map(decodeClearKeyEntry);
+  }
+  if (typeof rawKeys === 'string') {
+    return decodeClearKeyEntry(rawKeys);
+  }
+  return rawKeys;
+}
+
 function normalizeChannelItem(item, idx) {
   if (!item || typeof item !== 'object') return null;
   const rawUrl = String(item.url || '').trim();
@@ -754,9 +808,10 @@ function normalizeChannelItem(item, idx) {
   const headers = sanitizeHeaders(item.headers);
 
   const rawProt = item.protection && typeof item.protection === 'object' ? item.protection : {};
+  const rawKeys = item.keys ?? item.key ?? item.clearkeys ?? item.clearKeys ?? rawProt.keys ?? rawProt.key ?? rawProt.clearKeys ?? rawProt.clearkeys;
   const protection = sanitizeProtectionConfig({
     ...rawProt,
-    clearKeys: item.clearkeys ?? item.clearKeys ?? item.keys ?? rawProt.clearKeys ?? rawProt.clearkeys,
+    clearKeys: decodeChannelClearKeys(rawKeys),
     licenseUrl: item.licenseUrl ?? rawProt.licenseUrl,
     robustness: item.robustness ?? rawProt.robustness,
     headers: item.licenseHeaders ?? rawProt.headers,
@@ -878,7 +933,7 @@ video.addEventListener('error', () => {
   if (video.error.code === MediaError.MEDIA_ERR_NETWORK) {
     networkFailure(FORMAT_LABELS[source.type] || 'video');
   } else if (isMediaEncrypted || source?.protection || video.error.code === MediaError.MEDIA_ERR_DECODE) {
-    fail('Decryption error', 'The video player failed to decode media frames. Check the configured ClearKeys.');
+    fail('Decryption error', 'The video player failed to decode media frames. Check the configured keys.');
   } else {
     fail('This source could not be played', 'Check that the stream URL and codecs are supported by your browser.');
   }
